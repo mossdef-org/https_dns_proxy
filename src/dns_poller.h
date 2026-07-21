@@ -49,6 +49,12 @@ void dns_poller_init(dns_poller_t *d, struct ev_loop *loop,
                      const char *hostname,
                      int family, dns_poller_cb cb, void *cb_data);
 
+// Forces an immediate re-resolution of the bootstrap hostname. Cancels any
+// in-flight query (recreating the c-ares sockets in the process) and re-arms
+// the poll timer to fire right away. Safe to call at any time, e.g. after a
+// network change.
+void dns_poller_trigger(dns_poller_t *d);
+
 // Tears down timer and frees resources associated with a dns poller.
 void dns_poller_cleanup(dns_poller_t *d);
 

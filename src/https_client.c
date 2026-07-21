@@ -313,6 +313,13 @@ static void https_fetch_ctx_init(https_client_t *client,
   ASSERT_CURL_EASY_SETOPT(ctx, CURLOPT_FOLLOWLOCATION, 0L);
   ASSERT_CURL_EASY_SETOPT(ctx, CURLOPT_NOSIGNAL, 1L);  // Disable curl's signal handling to avoid conflicts with libev
   ASSERT_CURL_EASY_SETOPT(ctx, CURLOPT_TIMEOUT, client->connections > 0 ? 5L : 10L /* seconds */);
+  // Let the kernel probe idle connections so half-open ones (e.g. left behind
+  // by a WAN flap) are detected sooner even if a reset is ever missed. Does not
+  // force fresh connections, so HTTP/2 multiplexing and connection reuse are
+  // preserved.
+  ASSERT_CURL_EASY_SETOPT(ctx, CURLOPT_TCP_KEEPALIVE, 1L);
+  ASSERT_CURL_EASY_SETOPT(ctx, CURLOPT_TCP_KEEPIDLE, 30L);
+  ASSERT_CURL_EASY_SETOPT(ctx, CURLOPT_TCP_KEEPINTVL, 10L);
   // We know Google supports this, so force it.
   ASSERT_CURL_EASY_SETOPT(ctx, CURLOPT_SSLVERSION, (long)CURL_SSLVERSION_TLSv1_2);
   ASSERT_CURL_EASY_SETOPT(ctx, CURLOPT_ERRORBUFFER, ctx->curl_errbuf); // zeroed by calloc

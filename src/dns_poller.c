@@ -265,6 +265,18 @@ void dns_poller_init(dns_poller_t *d, struct ev_loop *loop,
   d->io_events_count = nameservers;
 }
 
+void dns_poller_trigger(dns_poller_t *d) {
+  // Drop any zombie queries. ares_cancel() synchronously invokes the pending
+  // callback (ares_cb) with ARES_ECANCELLED, which clears request_ongoing and
+  // re-arms the timer; we override that re-arm below so the next lookup fires
+  // immediately instead of after the retry interval.
+  ares_cancel(d->ares);
+  d->request_ongoing = 0;
+  ev_timer_stop(d->loop, &d->timer);
+  ev_timer_set(&d->timer, 0, 0);  // fire ASAP
+  ev_timer_start(d->loop, &d->timer);
+}
+
 void dns_poller_cleanup(dns_poller_t *d) {
   ares_destroy(d->ares);
   ev_timer_stop(d->loop, &d->timer);

@@ -95,6 +95,30 @@ static void sigpipe_cb(struct ev_loop __attribute__((__unused__)) *loop,
   ELOG("Received SIGPIPE. Ignoring.");
 }
 
+// State the SIGUSR1 handler needs to reset the client after a network change.
+typedef struct {
+  https_client_t *https_client;
+  dns_poller_t *dns_poller;  // NULL when DNS polling is disabled
+} reset_ctx_t;
+
+// On SIGUSR1, proactively rebuild libcurl's connection pool instead of waiting
+// for a query to time out. After a WAN flap the pooled TLS/TCP connections are
+// bound to a route/source address that no longer works; reusing them stalls
+// queries in kernel TCP retransmit backoff until the daemon is restarted. An
+// external supervisor (e.g. OpenWrt hotplug) sends SIGUSR1 on WAN up so we
+// recover immediately without a full restart. SIGUSR2 is already taken by the
+// flight recorder.
+static void signal_reset_cb(struct ev_loop __attribute__((__unused__)) *loop,
+                            ev_signal *w,
+                            int __attribute__((__unused__)) revents) {
+  const reset_ctx_t *ctx = (const reset_ctx_t *)w->data;
+  ILOG("Received SIGUSR1: network change, resetting HTTPS client.");
+  https_client_reset(ctx->https_client);  // empties curl connection pool
+  if (ctx->dns_poller != NULL) {
+    dns_poller_trigger(ctx->dns_poller);   // force immediate re-resolution
+  }
+}
+
 static void systemd_notify_ready(void) {
 #if HAS_LIBSYSTEMD == 1
   static uint8_t called_once = 0;
@@ -336,6 +360,14 @@ int main(int argc, char *argv[]) {
     systemd_notify_ready();
   }
 
+  // Registered here, after dns_poller is finalized, so its (possibly NULL)
+  // value is captured correctly.
+  reset_ctx_t reset_ctx = { &https_client, dns_poller };
+  ev_signal sigusr1;
+  ev_signal_init(&sigusr1, signal_reset_cb, SIGUSR1);
+  sigusr1.data = &reset_ctx;
+  ev_signal_start(loop, &sigusr1);
+
   ev_run(loop, 0);
   DLOG("loop breaked");
 
@@ -346,6 +378,7 @@ int main(int argc, char *argv[]) {
   }
 
   logging_events_cleanup(loop);
+  ev_signal_stop(loop, &sigusr1);
   ev_signal_stop(loop, &sigterm);
   ev_signal_stop(loop, &sigint);
   ev_signal_stop(loop, &sigpipe);
