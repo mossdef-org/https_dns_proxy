@@ -25,7 +25,7 @@ struct doh_proxy {
   // fallback resolver and risk a recursion through our own listener).
   uint8_t awaiting_bootstrap;
   doh_proxy_bootstrap_done_cb bootstrap_done_cb;
-} __attribute__((aligned(64)));
+};
 
 // Per-request transient state. Lives from doh_proxy_handle_request to
 // https_resp_cb, when the response (or failure) returns from libcurl.
@@ -34,9 +34,10 @@ typedef struct {
   dns_listener_t *listener;
   ev_tstamp start_tstamp;
   struct sockaddr_storage raddr;
+  uint64_t connection_id;
   char *dns_req;
   size_t dns_req_len;
-} __attribute__((packed)) __attribute__((aligned(128))) doh_request_t;
+} doh_request_t;
 
 doh_proxy_t * doh_proxy_create(struct ev_loop *loop,
                                https_client_t *client,
@@ -73,10 +74,26 @@ void doh_proxy_set_resolv(doh_proxy_t *p, const char *buf) {
   }
 }
 
-// Returns 1 if `addr_list` is a (possibly equal, possibly proper) subset of
-// `full_list`, where both are comma-separated IP literals. Used to decide
-// whether a fresh poll result actually changed anything; if every IP in the
-// new list is already in the old list, we skip the curl reset.
+// Returns 1 if the comma-separated `list` has an element that is exactly the
+// `address_len` bytes at `address`. Whole elements are compared, so
+// "192.0.2.1" does not match "192.0.2.10".
+static int addr_list_contains(const char *list, const char *address,
+                              size_t address_len) {
+  const char *pos = list;
+  const char *end = list + strlen(list);
+  while (pos < end) {
+    const char *comma = strchr(pos, ',');
+    const size_t element_len = (size_t)(comma ? comma - pos : end - pos);
+    if (element_len == address_len && strncmp(pos, address, address_len) == 0) {
+      return 1;
+    }
+    pos += element_len + 1;
+  }
+  return 0;
+}
+
+// Returns 1 if `list` contains an address that is missing from `full_list`.
+// Both are comma-separated IP literals.
 static int addr_list_reduced(const char* full_list, const char* list) {
   const char *pos = list;
   const char *end = list + strlen(list);
@@ -91,10 +108,7 @@ static int addr_list_reduced(const char* full_list, const char* list) {
     strncpy(current, pos, ip_len);
     current[ip_len] = '\0';
 
-    const char *match_begin = strstr(full_list, current);
-    if (!match_begin ||
-        !(match_begin == full_list || *(match_begin - 1) == ',') ||
-        !(*(match_begin + ip_len) == ',' || *(match_begin + ip_len) == '\0')) {
+    if (!addr_list_contains(full_list, current, ip_len)) {
       DLOG("IP address missing: %s", current);
       return 1;
     }
@@ -128,7 +142,12 @@ void doh_proxy_handle_resolver_update(const char *hostname, void *ctx,
     char * old_addr_list = strstr(p->resolv->data, port_colon);
     if (old_addr_list) {
       old_addr_list += strlen(port_colon);
-      if (!addr_list_reduced(addr_list, old_addr_list)) {
+      // Only an identical set of addresses counts as unchanged. A poll made
+      // while the network is down can return a subset (e.g. c-ares still had
+      // only the AAAA answer cached). That subset gets installed, so the
+      // full list that comes back afterwards must be installed again.
+      if (!addr_list_reduced(addr_list, old_addr_list) &&
+          !addr_list_reduced(old_addr_list, addr_list)) {
         DLOG("DNS server IP address unchanged (%s).", buf + ip_start);
         free((void*)addr_list);
         return;
@@ -137,16 +156,24 @@ void doh_proxy_handle_resolver_update(const char *hostname, void *ctx,
   }
   free((void*)addr_list);
   DLOG("Received new DNS server IP '%s'", buf + ip_start);
-  curl_slist_free_all(p->resolv);
-  p->resolv = curl_slist_append(NULL, buf);
+  struct curl_slist *new_resolv = curl_slist_append(NULL, buf);
+  if (new_resolv == NULL) {
+    FLOG("Out of mem updating DNS server IP");
+  }
 
   // Reset libcurl: in-flight connections were aimed at the old IP, and curl
   // gets confused if we leave them around with a different CURLOPT_RESOLVE.
+  // The old list must remain alive until every easy handle referencing it has
+  // been removed and cleaned up by the reset.
   https_client_reset(p->client);
+  curl_slist_free_all(p->resolv);
+  p->resolv = new_resolv;
 
   if (p->awaiting_bootstrap) {
     p->awaiting_bootstrap = 0;
-    p->bootstrap_done_cb();
+    if (p->bootstrap_done_cb != NULL) {
+      p->bootstrap_done_cb();
+    }
   }
 }
 
@@ -162,7 +189,7 @@ static void doh_response_cb(void *data, char *buf, size_t buflen) {
 
   if (buf != NULL) {  // NULL on timeout / DNS failure / similar.
     if (buflen < DNS_HEADER_LENGTH) {
-      WLOG("%04hX: Malformed response received, too short: %u", req_id, buflen);
+      WLOG("%04hX: Malformed response received, too short: %zu", req_id, buflen);
     } else {
       const uint16_t resp_id = ntohs(*((uint16_t*)buf));
       if (req_id != resp_id) {
@@ -170,6 +197,7 @@ static void doh_response_cb(void *data, char *buf, size_t buflen) {
              req_id, resp_id);
       } else {
         req->listener->respond(req->listener, (struct sockaddr*)&req->raddr,
+                               req->connection_id,
                                req->dns_req, req->dns_req_len, buf, buflen);
         if (p->stat) {
           stat_request_end(p->stat, buflen,
@@ -180,12 +208,16 @@ static void doh_response_cb(void *data, char *buf, size_t buflen) {
     }
   }
 
+  if (req->listener->request_complete != NULL) {
+    req->listener->request_complete(req->listener, (struct sockaddr*)&req->raddr,
+                                    req->connection_id);
+  }
   free((void*)req->dns_req);
   free(req);
 }
 
 void doh_proxy_handle_request(void *ctx, dns_listener_t *listener,
-                              struct sockaddr *raddr,
+                              struct sockaddr *raddr, uint64_t connection_id,
                               char *dns_req, size_t dns_req_len) {
   doh_proxy_t *p = (doh_proxy_t *)ctx;
 
@@ -194,6 +226,9 @@ void doh_proxy_handle_request(void *ctx, dns_listener_t *listener,
 
   if (p->awaiting_bootstrap) {
     WLOG("%04hX: Query received before bootstrapping is completed, discarding.", req_id);
+    if (listener->request_complete != NULL) {
+      listener->request_complete(listener, raddr, connection_id);
+    }
     free(dns_req);
     return;
   }
@@ -204,6 +239,7 @@ void doh_proxy_handle_request(void *ctx, dns_listener_t *listener,
   }
   req->proxy = p;
   req->listener = listener;
+  req->connection_id = connection_id;
   req->dns_req = dns_req;
   req->dns_req_len = dns_req_len;
   // raddr length depends on family; sockaddr_storage holds either. Copy what

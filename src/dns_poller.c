@@ -1,9 +1,11 @@
 #include <arpa/inet.h>
+#include <errno.h>
 #include <netdb.h>
 #include <string.h>
 
 #include "dns_poller.h"
 #include "logging.h"
+#include "outbound_interface.h"
 
 static void sock_cb(struct ev_loop __attribute__((unused)) *loop,
                     ev_io *w, int revents) {
@@ -13,9 +15,9 @@ static void sock_cb(struct ev_loop __attribute__((unused)) *loop,
 }
 
 static struct ev_io * get_io_event(dns_poller_t *d, int sock) {
-  for (unsigned i = 0; i < d->io_events_count; i++) {
-    if (d->io_events[i].fd == sock) {
-      return &d->io_events[i];
+  for (dns_io_event_t *event = d->io_events; event; event = event->next) {
+    if (event->watcher.fd == sock) {
+      return &event->watcher;
     }
   }
   return NULL;
@@ -27,16 +29,24 @@ static void sock_state_cb(void *data, int fd, int read, int write) {
   struct ev_io *io_event_ptr = get_io_event(d, fd);
   if (io_event_ptr) {
     ev_io_stop(d->loop, io_event_ptr);
-    io_event_ptr->fd = 0;
+    io_event_ptr->fd = ARES_SOCKET_BAD;
     DLOG("Released used io event: %p", io_event_ptr);
   }
   if (!read && !write) {
     return;
   }
   // reserve and start new event on unused slot
-  io_event_ptr = get_io_event(d, 0);
+  io_event_ptr = get_io_event(d, ARES_SOCKET_BAD);
   if (!io_event_ptr) {
-    FLOG("c-ares needed more IO event handler, than the number of provided nameservers: %u", d->io_events_count);
+    // libev retains watcher pointers: allocate stable nodes instead of reallocating.
+    dns_io_event_t *event = calloc(1, sizeof(*event));
+    if (!event) {
+      FLOG("Out of mem allocating DNS socket watcher");
+    }
+    event->next = d->io_events;
+    d->io_events = event;
+    io_event_ptr = &event->watcher;
+    io_event_ptr->data = d;
   }
   DLOG("Reserved new io event: %p", io_event_ptr);
   ev_io_init(io_event_ptr, sock_cb, fd,
@@ -158,6 +168,19 @@ static void set_bootstrap_source_addr(ares_channel channel,
   }
 }
 
+static int configure_bootstrap_socket(ares_socket_t socket_fd,
+                                      int __attribute__((unused)) type,
+                                      void *userdata) {
+  dns_poller_t *d = (dns_poller_t *)userdata;
+  if (outbound_interface_bind_socket(socket_fd, d->outbound_interface) != 0) {
+    const int bind_errno = errno;
+    ELOG("Failed to bind bootstrap DNS socket to interface '%s': %s (%d)",
+         d->outbound_interface, strerror(bind_errno), bind_errno);
+    return -1;
+  }
+  return ARES_SUCCESS;
+}
+
 static ev_tstamp get_timeout(dns_poller_t *d)
 {
     static struct timeval max_tv = {.tv_sec = 5, .tv_usec = 0};
@@ -211,8 +234,10 @@ void dns_poller_init(dns_poller_t *d, struct ev_loop *loop,
                      const char *bootstrap_dns,
                      int bootstrap_dns_polling_interval,
                      const char *source_addr,
+                     const char *outbound_interface,
                      const char *hostname,
                      int family, dns_poller_cb cb, void *cb_data) {
+  d->io_events = NULL;
   int r = ares_library_init(ARES_LIB_INIT_ALL);
   if (r != ARES_SUCCESS) {
     FLOG("ares_library_init error: %s", ares_strerror(r));
@@ -225,6 +250,14 @@ void dns_poller_init(dns_poller_t *d, struct ev_loop *loop,
     .sock_state_cb_data = d
   };
   int optmask = ARES_OPT_TIMEOUTMS | ARES_OPT_TRIES | ARES_OPT_SOCK_STATE_CB;
+#ifdef ARES_OPT_QUERY_CACHE
+  // The poller re-resolves on its own schedule, so the c-ares query cache
+  // (on by default since c-ares 1.31) adds nothing. While the network is
+  // down it answers from whichever of the A/AAAA records has not expired
+  // yet, and that partial list would be installed as a change.
+  options.qcache_max_ttl = 0;
+  optmask |= ARES_OPT_QUERY_CACHE;
+#endif
 
   r = ares_init_options(&d->ares, &options, optmask);
   if (r != ARES_SUCCESS) {
@@ -237,9 +270,23 @@ void dns_poller_init(dns_poller_t *d, struct ev_loop *loop,
   }
 
   d->loop = loop;
-  d->hostname = hostname;
+  d->hostname = strdup(hostname);
+  if (d->hostname == NULL) {
+    FLOG("Out of mem");
+  }
+  d->outbound_interface = NULL;
+  if (outbound_interface != NULL) {
+    d->outbound_interface = strdup(outbound_interface);
+    if (d->outbound_interface == NULL) {
+      FLOG("Out of mem");
+    }
+  }
   d->family = family;
   set_bootstrap_source_addr(d->ares, source_addr, family);
+  if (d->outbound_interface != NULL) {
+    ares_set_socket_configure_callback(d->ares, configure_bootstrap_socket,
+                                       d);
+  }
   d->cb = cb;
   d->polling_interval = bootstrap_dns_polling_interval;
   d->request_ongoing = 0;
@@ -247,22 +294,6 @@ void dns_poller_init(dns_poller_t *d, struct ev_loop *loop,
   ev_timer_init(&d->timer, timer_cb, 0, 0);
   d->timer.data = d;
   ev_timer_start(d->loop, &d->timer);
-
-  unsigned nameservers = 1;
-  for (unsigned i = 0; bootstrap_dns[i]; i++) {
-    if (bootstrap_dns[i] == ',') {
-      nameservers++;
-    }
-  }
-  DLOG("Nameservers count: %d", nameservers);
-  d->io_events = (ev_io *)calloc(nameservers, sizeof(ev_io));  // zeroed!
-  if (!d->io_events) {
-    FLOG("Out of mem");
-  }
-  for (unsigned i = 0; i < nameservers; i++) {
-    d->io_events[i].data = d;
-  }
-  d->io_events_count = nameservers;
 }
 
 void dns_poller_trigger(dns_poller_t *d) {
@@ -281,5 +312,12 @@ void dns_poller_cleanup(dns_poller_t *d) {
   ares_destroy(d->ares);
   ev_timer_stop(d->loop, &d->timer);
   ares_library_cleanup();
-  free(d->io_events);
+  while (d->io_events) {
+    dns_io_event_t *event = d->io_events;
+    d->io_events = event->next;
+    ev_io_stop(d->loop, &event->watcher);
+    free(event);
+  }
+  free(d->hostname);
+  free(d->outbound_interface);
 }

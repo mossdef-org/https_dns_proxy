@@ -22,11 +22,17 @@
 #include "https_client.h"
 #include "logging.h"
 #include "options.h"
+#include "outbound_interface.h"
 #include "stat.h"
 
-static int is_ipv4_address(char *str) {
+static int is_ipv4_address(const char *str) {
     struct in6_addr addr;
     return inet_pton(AF_INET, str, &addr) == 1;
+}
+
+static int is_ip_address(const char *str) {
+    struct in6_addr addr;
+    return is_ipv4_address(str) || inet_pton(AF_INET6, str, &addr) == 1;
 }
 
 enum url_type {
@@ -119,6 +125,16 @@ static void signal_reset_cb(struct ev_loop __attribute__((__unused__)) *loop,
   }
 }
 
+static void shutdown_timeout_cb(struct ev_loop *loop,
+                                 ev_timer __attribute__((__unused__)) *w,
+                                 int __attribute__((__unused__)) revents) {
+  // A one-shot timer is stopped before its callback. Balance the ev_unref()
+  // used below to allow an otherwise idle shutdown to finish immediately.
+  ev_ref(loop);
+  ILOG("Shutdown grace period expired, aborting outstanding requests");
+  ev_break(loop, EVBREAK_ALL);
+}
+
 static void systemd_notify_ready(void) {
 #if HAS_LIBSYSTEMD == 1
   static uint8_t called_once = 0;
@@ -178,6 +194,30 @@ static const char * sw_version(void) {
 #else
   return "2025.8.26-atLeast";  // update date sometimes, like 1-2 times a year
 #endif
+}
+
+static void validate_outbound_settings(const options_t *opt) {
+  if (opt->outbound_interface == NULL) {
+    return;
+  }
+  if (outbound_interface_validate(opt->outbound_interface) != 0) {
+    const int bind_errno = errno;
+    switch (bind_errno) {
+      case ENODEV:
+        FLOG("Outbound interface '%s' does not exist", opt->outbound_interface);
+        break;
+      case EPERM:
+      case EACCES:
+        FLOG("Permission denied binding to outbound interface '%s'; "
+             "start as the final service user with CAP_NET_RAW",
+             opt->outbound_interface);
+        break;
+      default:
+        FLOG("Cannot bind outbound sockets to interface '%s': %s (%d)",
+             opt->outbound_interface, strerror(bind_errno), bind_errno);
+        break;
+    }
+  }
 }
 
 int main(int argc, char *argv[]) {
@@ -297,6 +337,8 @@ int main(int argc, char *argv[]) {
     FLOG("Failed to set uid");
   }
 
+  validate_outbound_settings(&opt);
+
   if (opt.daemonize) {
     // daemon() is non-standard. If needed, see OpenSSH openbsd-compat/daemon.c
     if (daemon(0, 0) == -1) {
@@ -329,13 +371,20 @@ int main(int argc, char *argv[]) {
         doh_proxy_set_port(proxy, port);
         if (opt.resolver_ip == NULL) {
           dns_poller = (dns_poller_t *)calloc(1, sizeof(dns_poller_t));
+          if (dns_poller == NULL) {
+            FLOG("Out of mem");
+          }
           doh_proxy_await_bootstrap(proxy, systemd_notify_ready);
           dns_poller_init(dns_poller, loop, opt.bootstrap_dns,
                           opt.bootstrap_dns_polling_interval, opt.source_addr,
+                          opt.outbound_interface,
                           hostname, opt.ipv4 ? AF_INET : AF_UNSPEC,
                           doh_proxy_handle_resolver_update, proxy);
           ILOG("DNS polling initialized for '%s'", hostname);
         } else {
+          if (!is_ip_address(opt.resolver_ip)) {
+            FLOG("Resolver IP override '%s' is not a valid IP literal", opt.resolver_ip);
+          }
           const size_t resolv_buf_len = strlen(hostname) + 1 + PORT_STR_LENGTH + 1 + strlen(opt.resolver_ip) + 1;
           char * resolv_buf = (char *)calloc(resolv_buf_len, sizeof(char));
           (void)snprintf(resolv_buf, resolv_buf_len, "%s:%u:%s", hostname, port, opt.resolver_ip);
@@ -347,6 +396,9 @@ int main(int argc, char *argv[]) {
         break;
       case URL_TYPE_IP:
         doh_proxy_set_port(proxy, port);
+        if (opt.resolver_ip != NULL) {
+          WLOG("Resolver URL already contains an IP address, ignoring -R %s", opt.resolver_ip);
+        }
         ILOG("Resolver prefix '%s' doesn't appear to contain a hostname. "
              "DNS polling disabled.", opt.resolver_url);
         systemd_notify_ready();
@@ -388,17 +440,26 @@ int main(int argc, char *argv[]) {
   }
   stat_stop(&stat);
 
+  ev_timer shutdown_timer;
+  ev_timer_init(&shutdown_timer, shutdown_timeout_cb, DNS_SHUTDOWN_TIMEOUT_S, 0);
+  ev_timer_start(loop, &shutdown_timer);
+  ev_unref(loop);
   DLOG("re-entering loop");
   ev_run(loop, 0);
+  if (ev_is_active(&shutdown_timer)) {
+    ev_ref(loop);
+    ev_timer_stop(loop, &shutdown_timer);
+  }
   DLOG("loop finished all events");
 
+  // Aborting transfers invokes completion callbacks. Keep the listeners and
+  // proxy alive until those callbacks have released their request state.
+  // The proxy's CURLOPT_RESOLVE list must also outlive the curl easy handles.
+  https_client_cleanup(&https_client);
   udp_listener->destroy(udp_listener);
   if (tcp_listener != NULL) {
     tcp_listener->destroy(tcp_listener);
   }
-  // The CURLOPT_RESOLVE list owned by the proxy must outlive in-flight curl
-  // easy handles, which is why https_client_cleanup runs first.
-  https_client_cleanup(&https_client);
   doh_proxy_destroy(proxy);
   stat_cleanup(&stat);
 
